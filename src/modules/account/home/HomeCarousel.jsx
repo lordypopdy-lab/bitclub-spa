@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { HERO_CARDS } from "./data/mockData.js";
+import { HERO_CARDS } from "./data/marketService.js";
 
 const HomeCarousel = () => {
   const [idx, setIdx] = useState(0);

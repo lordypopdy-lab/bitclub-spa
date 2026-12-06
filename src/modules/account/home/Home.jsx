@@ -8,7 +8,7 @@ import HomeTabs from "./HomeTabs.jsx";
 import HomeSubTabs from "./HomeSubTabs.jsx";
 import HomeCoinList from "./HomeCoinList.jsx";
 import MenubarFooter from "../ui/MenubarFooter.jsx";
-import { MAIN_TABS, SUB_TABS } from "./data/mockData.js";
+import { MAIN_TABS, SUB_TABS } from "./data/marketService.js";
 
 const Home = () => {
   const [tab, setTab] = useState("Spot");

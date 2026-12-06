@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
 import MarketCard from "./components/MarketCard.jsx";
-import { MARKET_TICKERS } from "./data/mockData.js";
+import { MARKET_TICKERS } from "./data/marketService.js";
 
 const HomeMarketCards = () => {
+  
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const t = setInterval(() => setTick((x) => x + 1), 3500);
