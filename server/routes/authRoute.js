@@ -2,7 +2,6 @@ const express = require("express");
 const router  = express.Router();
 
 const {
-  getOTP,
   registerUser,
   userInfo,
   pinCheck,
@@ -19,8 +18,6 @@ const {
   changePassword,
   contractOneCheck,
   pinVerify,
-  verifyOtp,
-  fetchOTP,
   fetchKyc,
   googleLogin,
   createNotification,
@@ -41,33 +38,27 @@ const {
   DeclineKyc,
   DeleteKyc,
   fetchAllKyc,
+  getKycImage,
   Erc20WalletAuth,
   BtcWalletAuth,
   BNBWalletAuth,
   markNotificationsRead,
 } = require("../controllers/authController");
 
-const { requireAuth, requireSelf } = require("../middlewares/auth");
+const { requireAuth, requireSelf, requireAdmin } = require("../middlewares/auth");
 const {
   authLimiter,
-  otpLimiter,
   sensitiveLimiter,
   walletLimiter,
 } = require("../middlewares/rateLimit");
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PUBLIC — Auth (rate-limited)
+// PUBLIC — Auth (rate-limited). Registration and login are direct
+// email+password — the OTP flow has been removed.
 // ─────────────────────────────────────────────────────────────────────────────
 router.post("/login",       authLimiter, loginUser);
 router.post("/loginGoogle", authLimiter, googleLogin);
 router.post("/register",    authLimiter, registerUser);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// PUBLIC — OTP (tighter rate limit; no auth required — used for password reset
-// and email verification before login)
-// ─────────────────────────────────────────────────────────────────────────────
-router.post("/getOTP",    otpLimiter, getOTP);
-router.post("/verifyOtp", otpLimiter, verifyOtp);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC — Token list
@@ -87,7 +78,6 @@ router.post("/profile",         requireAuth, requireSelf, getProfile);
 router.post("/userInfo",        requireAuth, requireSelf, userInfo);
 router.post("/nameUpdate",      requireAuth, requireSelf, updateUserName);
 router.post("/changePassword",  requireAuth, requireSelf, sensitiveLimiter, changePassword);
-router.post("/fetchOTP",        requireAuth, requireSelf, fetchOTP);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AUTHENTICATED — PIN
@@ -105,7 +95,7 @@ router.post("/notification",           requireAuth, requireSelf, createNotificat
 router.post("/markNotificationsRead",  requireAuth, requireSelf, markNotificationsRead);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// AUTHENTICATED — KYC
+// AUTHENTICATED — KYC (user side)
 // ─────────────────────────────────────────────────────────────────────────────
 router.post("/citizenId", requireAuth, requireSelf, sensitiveLimiter, citizenId);
 router.post("/fetchKyc",  requireAuth, requireSelf, fetchKyc);
@@ -113,10 +103,10 @@ router.post("/fetchKyc",  requireAuth, requireSelf, fetchKyc);
 // ─────────────────────────────────────────────────────────────────────────────
 // AUTHENTICATED — Wallets & Accounts
 // ─────────────────────────────────────────────────────────────────────────────
-router.post("/getAccounts",    requireAuth, requireSelf, walletLimiter, getAccounts);
-router.post("/BNBWalletAuth",  requireAuth, requireSelf, walletLimiter, BNBWalletAuth);
-router.post("/BtcWalletAuth",  requireAuth, requireSelf, walletLimiter, BtcWalletAuth);
-router.post("/Erc20WalletAuth",requireAuth, requireSelf, walletLimiter, Erc20WalletAuth);
+router.post("/getAccounts",     requireAuth, requireSelf, walletLimiter, getAccounts);
+router.post("/BNBWalletAuth",   requireAuth, requireSelf, walletLimiter, BNBWalletAuth);
+router.post("/BtcWalletAuth",   requireAuth, requireSelf, walletLimiter, BtcWalletAuth);
+router.post("/Erc20WalletAuth", requireAuth, requireSelf, walletLimiter, Erc20WalletAuth);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AUTHENTICATED — Contract One
@@ -141,13 +131,13 @@ router.post("/setContractTwoLogs",    requireAuth, requireSelf, contractTwoTrxLo
 router.post("/getProfitTwo",          requireAuth, requireSelf, getProfitTwo);
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ADMIN — KYC management
-// TODO: replace requireAuth with a proper requireAdmin middleware once an
-// admin role is added to the User schema.
+// ADMIN — KYC management. Every route requires requireAuth + requireAdmin;
+// ordinary authenticated users receive 403.
 // ─────────────────────────────────────────────────────────────────────────────
-router.get("/fetchAllKyc",   requireAuth, fetchAllKyc);
-router.post("/approveKyc",   requireAuth, ApproveKyc);
-router.post("/declineKyc",   requireAuth, DeclineKyc);
-router.post("/deleteKyc",    requireAuth, DeleteKyc);
+router.get("/fetchAllKyc",      requireAuth, requireAdmin, fetchAllKyc);
+router.post("/kycImage",       requireAuth, requireAdmin, getKycImage);
+router.post("/approveKyc",     requireAuth, requireAdmin, ApproveKyc);
+router.post("/declineKyc",     requireAuth, requireAdmin, DeclineKyc);
+router.post("/deleteKyc",      requireAuth, requireAdmin, DeleteKyc);
 
 module.exports = router;

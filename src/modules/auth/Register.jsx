@@ -4,7 +4,6 @@ import FadeLoader from "react-spinners/FadeLoader";
 import { FiEye, FiEyeOff } from "react-icons/fi";
 import { GoogleLogin } from "@react-oauth/google";
 import { Link, useNavigate } from "react-router-dom";
-import { jwtDecode } from "jwt-decode";
 import PrivacyModal from "../../components/ui/PrivacyModal";
 
 import { registerApi, googleLoginApi } from "./authService";
@@ -58,21 +57,18 @@ const Register = () => {
     setLoading(true);
 
     try {
-      const decoded = jwtDecode(credentialResponse.credential);
-      const { email, name, picture, email_verified } = decoded;
+      // Only the signed Google credential is sent — the server verifies it
+      // and derives email/name/picture from the verified token.
+      const res = await googleLoginApi(credentialResponse.credential);
 
-      if (email_verified) {
-        const res = await googleLoginApi({ email, name, picture });
+      toast.success("Login Successfully, Welcome!");
 
-        toast.success("Login Successfully, Welcome!");
+      localStorage.setItem("email", res.email);
+      localStorage.setItem("pin", res._id);
 
-        localStorage.setItem("email", email);
-        localStorage.setItem("pin", res._id);
+      setUser(res);
 
-        setUser(res);
-
-        navigate("/Home");
-      }
+      navigate("/Home");
     } catch (error) {
       toast.error("Login failed");
       setLoading(false);

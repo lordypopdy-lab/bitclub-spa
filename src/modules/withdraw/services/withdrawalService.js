@@ -45,6 +45,9 @@ export const WithdrawalService = {
     if (isDuplicate(key)) throw new Error("Duplicate withdrawal blocked. Please wait.");
     recent.push({ key, t: Date.now() });
 
+    // NOTE: until the server-side withdrawal pipeline lands (Phase 2),
+    // requests are recorded as PENDING only. We deliberately do NOT
+    // simulate broadcast or completion — no fake transaction success.
     BalanceRepository.freeze(req.symbol, Number(req.amount));
     const tx = WithdrawalRepository.create({
       type: "onchain",
@@ -56,22 +59,12 @@ export const WithdrawalService = {
       fee: v.fee,
       receive: v.receive,
       usdValue: v.usdValue,
+      status: "pending",
     });
     NotificationRepository.push({
-      title: "Withdrawal submitted",
-      body: `${req.amount} ${req.symbol} to ${req.address.slice(0, 8)}…${req.address.slice(-6)}`,
+      title: "Withdrawal request submitted",
+      body: `${req.amount} ${req.symbol} to ${req.address.slice(0, 8)}…${req.address.slice(-6)} is pending processing.`,
     });
-
-    // Simulated async processing pipeline
-    setTimeout(() => {
-      WithdrawalRepository.updateStatus(tx.id, "processing");
-      NotificationRepository.push({ title: "Withdrawal processing", body: `Tx ${tx.id} is being broadcast.` });
-    }, 1500);
-    setTimeout(() => {
-      BalanceRepository.debitFrozen(req.symbol, Number(req.amount));
-      WithdrawalRepository.updateStatus(tx.id, "completed");
-      NotificationRepository.push({ title: "Withdrawal completed", body: `${v.receive} ${req.symbol} sent successfully.` });
-    }, 4500);
 
     return tx;
   },
@@ -93,6 +86,8 @@ export const WithdrawalService = {
     const v = this.validateInternal(req);
     if (!v.ok) throw new Error(v.error);
     BalanceRepository.debit(req.symbol, Number(req.amount));
+    // Recorded as pending until the server-side transfer pipeline exists —
+    // no fake "received" notification, no fake completion.
     const tx = WithdrawalRepository.create({
       type: "internal",
       symbol: req.symbol,
@@ -103,11 +98,12 @@ export const WithdrawalService = {
       fee: 0,
       receive: Number(req.amount),
       usdValue: v.usdValue,
-      status: "completed",
-      completedAt: Date.now(),
+      status: "pending",
     });
-    NotificationRepository.push({ title: "Internal transfer sent", body: `${req.amount} ${req.symbol} sent to ${req.recipient}` });
-    NotificationRepository.push({ title: "Internal transfer received", body: `${req.recipient} received ${req.amount} ${req.symbol} (simulated)` });
+    NotificationRepository.push({
+      title: "Internal transfer submitted",
+      body: `${req.amount} ${req.symbol} to ${req.recipient} is pending processing.`,
+    });
     return tx;
   },
 
@@ -132,9 +128,9 @@ export const WithdrawalService = {
     const fee = gross * (req.feeRate / 100);
     const net = gross - fee;
 
-    BalanceRepository.debit(req.symbol, Number(req.amount));
-    BalanceRepository.credit(req.fiat, net);
-
+    BalanceRepository.freeze(req.symbol, Number(req.amount));
+    // Recorded as pending until the server-side sell pipeline exists —
+    // fiat is NOT credited and the sale is NOT marked completed.
     const tx = WithdrawalRepository.create({
       type: "sell",
       symbol: req.symbol,
@@ -145,10 +141,12 @@ export const WithdrawalService = {
       receive: net,
       fiat: req.fiat,
       usdValue: v.usdValue,
-      status: "completed",
-      completedAt: Date.now(),
+      status: "pending",
     });
-    NotificationRepository.push({ title: "Sell completed", body: `Sold ${req.amount} ${req.symbol} for ${net.toFixed(2)} ${req.fiat}` });
+    NotificationRepository.push({
+      title: "Sell request submitted",
+      body: `Sell ${req.amount} ${req.symbol} for ${net.toFixed(2)} ${req.fiat} is pending processing.`,
+    });
     return tx;
   },
 };

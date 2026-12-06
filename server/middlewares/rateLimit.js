@@ -9,7 +9,7 @@ const newsLimiter = rateLimit({
   message: { error: "Too many requests. Slow down." },
 });
 
-// ─── Auth endpoints (login / register / OTP) ─────────────────────────────────
+// ─── Auth endpoints (login / register) ────────────────────────────────────────
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,  // 15 minutes
   max: 20,
@@ -17,15 +17,6 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: "Too many authentication attempts. Try again in 15 minutes." },
   skipSuccessfulRequests: false,
-});
-
-// ─── OTP-specific — tighter window ───────────────────────────────────────────
-const otpLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000,  // 10 minutes
-  max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many OTP requests. Try again in 10 minutes." },
 });
 
 // ─── Sensitive mutations (password change, PIN, KYC) ─────────────────────────
@@ -46,4 +37,4 @@ const walletLimiter = rateLimit({
   message: { error: "Too many wallet requests. Slow down." },
 });
 
-module.exports = { newsLimiter, authLimiter, otpLimiter, sensitiveLimiter, walletLimiter };
+module.exports = { newsLimiter, authLimiter, sensitiveLimiter, walletLimiter };

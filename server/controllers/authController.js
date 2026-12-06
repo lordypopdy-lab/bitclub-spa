@@ -1,12 +1,10 @@
 const axios    = require("axios");
-const crypto   = require("crypto");
 const jwt      = require("jsonwebtoken");
-const nodemailer = require("nodemailer");
 const { ethers }  = require("ethers");
 const CoinKey     = require("coinkey");
 
 const User             = require("../models/user");
-const OtpModel         = require("../models/OtpModel");
+const KycModel         = require("../models/OtpModel");
 const Admin            = require("../models/AdminModel/admin");
 const history          = require("../models/history");
 const PauseLogs        = require("../models/trxHistory");
@@ -16,35 +14,69 @@ const BtcWallet        = require("../models/BtcWallet");
 const BNBWallet        = require("../models/BNBWallet");
 const UserSecurity     = require("../models/checkPin");
 const UserContractOne  = require("../models/contractOne");
-const NotificationModel  = require("../models/notification");
-const notificationModel  = require("../models/notification");
-const userInfomation     = require("../models/userInformation");
+const NotificationModel = require("../models/notification");
+const userInfomation    = require("../models/userInformation");
 
 const { hashPassword, comparePassword } = require("../helpers/auth");
-const { encryptKey, decryptKey, isEncrypted } = require("../utils/walletCrypto");
+const { encryptKey } = require("../utils/walletCrypto");
+const { verifyGoogleIdToken } = require("../utils/googleVerify");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Create a reusable nodemailer transporter. */
-function createMailTransporter() {
-  return nodemailer.createTransport({
-    service: "gmail",
-    auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS,
-    },
-  });
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Sign the session JWT for a user. */
+function signSessionToken(user) {
+  return jwt.sign(
+    { id: user._id, email: user.email, name: user.name },
+    process.env.JWT_SECRET,
+    { expiresIn: "7d" }
+  );
 }
 
-/** Generates a random 6-digit OTP. */
-function generateOTP() {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+/** Attach the httpOnly session cookie and return the safe user payload. */
+function sendSession(res, user) {
+  const token = signSessionToken(user);
+  res
+    .cookie("token", token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    })
+    .json({
+      _id: user._id,
+      name: user.name,
+      email: user.email,
+      picture: user.picture,
+      verification: user.verification,
+      NotificationSeen: user.NotificationSeen,
+    });
+}
+
+/**
+ * Validates and coerces a client-supplied financial number.
+ * Returns { ok, value } — never trusts NaN / Infinity / huge values.
+ */
+function toFiniteNumber(v, { min = 0, max = 1e15 } = {}) {
+  const n = Number(v);
+  if (v === undefined || v === null || v === "" || !Number.isFinite(n)) {
+    return { ok: false };
+  }
+  if (n < min || n > max) return { ok: false };
+  return { ok: true, value: n };
+}
+
+/** Clamps a free-form string field (hashes, names) to a sane length. */
+function cleanStr(v, maxLen = 256) {
+  if (typeof v !== "string") return "";
+  return v.slice(0, maxLen);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KYC Management  (admin-only — protected in routes)
+// KYC Management  (admin-only — protected by requireAdmin in routes)
 // ─────────────────────────────────────────────────────────────────────────────
 
 const DeclineKyc = async (req, res) => {
@@ -52,11 +84,19 @@ const DeclineKyc = async (req, res) => {
     const { kycDecline } = req.body;
     if (!kycDecline) return res.status(400).json({ error: "KYC ID required." });
 
-    const result = await OtpModel.updateOne(
+    const result = await KycModel.updateOne(
       { _id: kycDecline },
-      { $set: { kycStatus: "Declined" } }
+      { $set: { kycStatus: "Declined", reviewedBy: req.user.email } }
     );
     if (result.modifiedCount > 0) {
+      // Keep the user record in sync so the UI reflects the decision
+      const record = await KycModel.findOne({ _id: kycDecline }, { email: 1 });
+      if (record) {
+        await User.updateOne(
+          { email: record.email },
+          { $set: { verification: "Declined" } }
+        );
+      }
       return res.json({ success: "KYC declined successfully." });
     }
     return res.status(404).json({ error: "KYC record not found." });
@@ -71,8 +111,15 @@ const DeleteKyc = async (req, res) => {
     const { kycAction } = req.body;
     if (!kycAction) return res.status(400).json({ error: "KYC ID required." });
 
-    const result = await OtpModel.deleteOne({ _id: kycAction });
+    const record = await KycModel.findOne({ _id: kycAction }, { email: 1 });
+    const result = await KycModel.deleteOne({ _id: kycAction });
     if (result.deletedCount > 0) {
+      if (record) {
+        await User.updateOne(
+          { email: record.email },
+          { $set: { verification: "Unverified" } }
+        );
+      }
       return res.json({ success: "KYC request deleted." });
     }
     return res.status(404).json({ error: "KYC record not found." });
@@ -87,11 +134,18 @@ const ApproveKyc = async (req, res) => {
     const { kycApprove } = req.body;
     if (!kycApprove) return res.status(400).json({ error: "KYC ID required." });
 
-    const result = await OtpModel.updateOne(
+    const result = await KycModel.updateOne(
       { _id: kycApprove },
-      { $set: { kycStatus: "Approved" } }
+      { $set: { kycStatus: "Approved", reviewedBy: req.user.email } }
     );
     if (result.modifiedCount > 0) {
+      const record = await KycModel.findOne({ _id: kycApprove }, { email: 1 });
+      if (record) {
+        await User.updateOne(
+          { email: record.email },
+          { $set: { verification: "Verified" } }
+        );
+      }
       return res.json({ success: "KYC approved successfully." });
     }
     return res.status(404).json({ error: "KYC record not found." });
@@ -101,13 +155,45 @@ const ApproveKyc = async (req, res) => {
   }
 };
 
+/**
+ * Admin-only list of KYC submissions.
+ * The identity image (kycPic) is NEVER included here — admins must
+ * request a specific record via getKycImage.
+ */
 const fetchAllKyc = async (req, res) => {
   try {
-    // Strip kycPic (base64 images can be large; admin dashboard should request individually)
-    const kyc = await OtpModel.find({}, { kycPic: 0 });
+    const kyc = await KycModel.find(
+      {},
+      { kycPic: 0 }
+    ).lean();
     return res.json({ kyc });
   } catch (err) {
     console.error("fetchAllKyc error:", err.message);
+    return res.status(500).json({ error: "Server error." });
+  }
+};
+
+/**
+ * Admin-only: fetch a single KYC record including the identity image,
+ * so a reviewer can inspect the document. Logged only by id.
+ */
+const getKycImage = async (req, res) => {
+  try {
+    const { id } = req.body;
+    if (!id) return res.status(400).json({ error: "KYC ID required." });
+
+    const record = await KycModel.findOne({ _id: id }, { kycPic: 1, email: 1, kycStatus: 1 });
+    if (!record) return res.status(404).json({ error: "KYC record not found." });
+
+    return res.json({
+      id: record._id,
+      email: record.email,
+      kycStatus: record.kycStatus,
+      kycPic: record.kycPic,
+    });
+  } catch (err) {
+    // Do not echo record contents into logs
+    console.error("getKycImage error:", err.message);
     return res.status(500).json({ error: "Server error." });
   }
 };
@@ -116,7 +202,7 @@ const fetchKyc = async (req, res) => {
   try {
     // req.user.email is set by requireAuth + requireSelf — safe to use directly
     const email = req.user.email;
-    const record = await OtpModel.findOne({ email });
+    const record = await KycModel.findOne({ email });
 
     if (record?.kycStatus === "Verified")  return res.json({ status: "Verified" });
     if (record?.kycStatus === "Approved")  return res.json({ status: "Approved" });
@@ -125,96 +211,6 @@ const fetchKyc = async (req, res) => {
     return res.json({ status: "Unverified" });
   } catch (err) {
     console.error("fetchKyc error:", err.message);
-    return res.status(500).json({ error: "Server error." });
-  }
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// OTP  (email verification for password-reset / registration confirm)
-// ─────────────────────────────────────────────────────────────────────────────
-
-const getOTP = async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: "Email is required." });
-
-    const otp = generateOTP();
-
-    // Hash the OTP before storing so the plaintext is never persisted
-    const hashedOtp = await hashPassword(otp);
-
-    const existing = await OtpModel.findOne({ email });
-    if (existing) {
-      await OtpModel.updateOne(
-        { email },
-        { $set: { Otp: hashedOtp, status: "Pending", otpCreatedAt: new Date() } }
-      );
-    } else {
-      await OtpModel.create({
-        email,
-        Otp: hashedOtp,
-        status: "Pending",
-        otpCreatedAt: new Date(),
-      });
-    }
-
-    const transporter = createMailTransporter();
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: email,
-      subject: "Your BITCLUB Verification Code",
-      text: `Your verification code is: ${otp}\n\nThis code expires in 15 minutes.\n\nIf you did not request this, please ignore this email.`,
-    });
-
-    // ✅ OTP is NOT returned in the response
-    return res.json({ message: "OTP sent successfully." });
-  } catch (err) {
-    console.error("getOTP error:", err.message);
-    return res.status(500).json({ error: "Failed to send OTP. Please try again." });
-  }
-};
-
-const verifyOtp = async (req, res) => {
-  try {
-    const { otp, email } = req.body;
-
-    if (!otp || !email) {
-      return res.status(400).json({ error: "Email and OTP are required." });
-    }
-
-    const record = await OtpModel.findOne({ email });
-    if (!record || !record.Otp) {
-      return res.status(400).json({ error: "No OTP found for this email. Request a new one." });
-    }
-
-    // Check expiry (15 minutes)
-    const created = record.otpCreatedAt || record._id.getTimestamp();
-    if (Date.now() - new Date(created).getTime() > 15 * 60 * 1000) {
-      return res.status(400).json({ error: "OTP has expired. Please request a new one." });
-    }
-
-    const match = await comparePassword(otp, record.Otp);
-    if (!match) {
-      return res.status(400).json({ error: "Incorrect OTP. Please check your email." });
-    }
-
-    await OtpModel.updateOne({ email }, { $set: { status: "Verified" } });
-    return res.json({ success: "OTP verified successfully." });
-  } catch (err) {
-    console.error("verifyOtp error:", err.message);
-    return res.status(500).json({ error: "Server error." });
-  }
-};
-
-const fetchOTP = async (req, res) => {
-  try {
-    const email = req.user.email; // from requireAuth
-    const record = await OtpModel.findOne({ email });
-
-    if (record?.status === "Verified") return res.json({ status: "Verified" });
-    return res.json({ status: "Unverified" });
-  } catch (err) {
-    console.error("fetchOTP error:", err.message);
     return res.status(500).json({ error: "Server error." });
   }
 };
@@ -230,17 +226,22 @@ const registerUser = async (req, res) => {
     if (!name || !name.trim()) {
       return res.status(400).json({ error: "Name is required." });
     }
-    if (!email || !email.trim()) {
-      return res.status(400).json({ error: "Email is required." });
+    if (!email || !EMAIL_RE.test(email.trim())) {
+      return res.status(400).json({ error: "A valid email is required." });
     }
-    if (!password || password.length < 6) {
-      return res.status(400).json({ error: "Password must be at least 6 characters." });
+    if (!password || password.length < 8) {
+      return res.status(400).json({ error: "Password must be at least 8 characters." });
+    }
+    if (!/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) {
+      return res.status(400).json({ error: "Password must contain letters and numbers." });
     }
     if (password !== comfirmPassword) {
       return res.status(400).json({ error: "Passwords do not match." });
     }
 
-    const existing = await User.findOne({ email: email.toLowerCase().trim() });
+    const normalizedEmail = email.toLowerCase().trim();
+
+    const existing = await User.findOne({ email: normalizedEmail });
     if (existing) {
       return res.status(409).json({ error: "An account with this email already exists." });
     }
@@ -250,10 +251,11 @@ const registerUser = async (req, res) => {
       picture: "",
       citizenId: "",
       verification: "Unverified",
-      name: name.trim(),
-      email: email.toLowerCase().trim(),
+      name: name.trim().slice(0, 120),
+      email: normalizedEmail,
       password: hashedPassword,
       NotificationSeen: 0,
+      role: "user",
     });
 
     // Best-effort admin counter update — don't block registration on failure
@@ -262,13 +264,13 @@ const registerUser = async (req, res) => {
       { $inc: { totalUser: 1 } }
     ).catch((e) => console.error("Admin counter update failed:", e.message));
 
-    // Return minimal user info — no password, no internal fields
+    // Return minimal user info — no password, no internal fields.
+    // Login is required right after registering (no auto-session).
     return res.status(201).json({
       _id: user._id,
       name: user.name,
       email: user.email,
       verification: user.verification,
-      NotificationSeen: user.NotificationSeen,
     });
   } catch (err) {
     console.error("registerUser error:", err.message);
@@ -300,59 +302,52 @@ const loginUser = async (req, res) => {
       return res.status(401).json({ error: "Invalid email or password." });
     }
 
-    const token = jwt.sign(
-      { id: user._id, email: user.email, name: user.name },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
-
-    res
-      .cookie("token", token, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
-        sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-        maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-      })
-      .json({
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        picture: user.picture,
-        verification: user.verification,
-        NotificationSeen: user.NotificationSeen,
-      });
+    sendSession(res, user);
   } catch (err) {
     console.error("loginUser error:", err.message);
     return res.status(500).json({ error: "Login failed. Please try again." });
   }
 };
 
+/**
+ * Google sign-in.
+ * SECURITY: the ONLY trusted input is `credential` — the raw Google ID token.
+ * Email, name and picture are extracted from the verified token server-side.
+ * The frontend must never send email/name directly.
+ */
 const googleLogin = async (req, res) => {
   try {
-    const { email, name, picture } = req.body;
-
-    if (!email || !name) {
-      return res.status(400).json({ error: "Google sign-in data is incomplete." });
+    const { credential } = req.body;
+    if (!credential) {
+      return res.status(400).json({ error: "Google credential is required." });
     }
 
-    let user = await User.findOne({ email: email.toLowerCase().trim() });
+    const verified = await verifyGoogleIdToken(credential);
+    if (!verified) {
+      return res.status(401).json({ error: "Google sign-in could not be verified." });
+    }
+
+    const { email, name, picture } = verified;
+
+    let user = await User.findOne({ email });
 
     if (user) {
-      // Update profile info from Google
+      // Refresh profile info from the verified Google payload
       await User.updateOne(
-        { email: user.email },
-        { $set: { name, picture } }
+        { email },
+        { $set: { name: name.slice(0, 120), picture: picture || user.picture } }
       );
-      user.name    = name;
-      user.picture = picture;
+      user.name    = name.slice(0, 120);
+      user.picture = picture || user.picture;
     } else {
       user = await User.create({
-        picture,
+        picture: picture || "",
         citizenId: "",
         verification: "Unverified",
-        name,
-        email: email.toLowerCase().trim(),
+        name: name.slice(0, 120),
+        email,
         NotificationSeen: 0,
+        role: "user",
       });
 
       Admin.updateOne(
@@ -361,27 +356,7 @@ const googleLogin = async (req, res) => {
       ).catch((e) => console.error("Admin counter update failed:", e.message));
     }
 
-    const token = jwt.sign(
-      { id: user._id, email: user.email, name: user.name },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
-
-    res
-      .cookie("token", token, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
-        sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      })
-      .json({
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        picture: user.picture,
-        verification: user.verification,
-        NotificationSeen: user.NotificationSeen,
-      });
+    sendSession(res, user);
   } catch (err) {
     console.error("googleLogin error:", err.message);
     return res.status(500).json({ error: "Google sign-in failed." });
@@ -412,6 +387,13 @@ const userInfo = async (req, res) => {
     const email   = req.user.email;
     const { Id, Country } = req.body;
 
+    if (Id !== undefined && typeof Id !== "string") {
+      return res.status(400).json({ error: "Invalid Id value." });
+    }
+    if (Country !== undefined && typeof Country !== "string") {
+      return res.status(400).json({ error: "Invalid Country value." });
+    }
+
     const existing = await userInfomation.findOne({ email });
     if (existing) {
       await userInfomation.updateOne(
@@ -440,7 +422,7 @@ const updateUserName = async (req, res) => {
 
     const result = await User.updateOne(
       { email },
-      { $set: { name: name.trim() } }
+      { $set: { name: name.trim().slice(0, 120) } }
     );
 
     if (result.modifiedCount > 0) {
@@ -477,7 +459,6 @@ const changePassword = async (req, res) => {
       return res.status(401).json({ error: "Current password is incorrect." });
     }
 
-    // FIX: was using undeclared `hashNew` (implicit global)
     const hashedNew = await hashPassword(newPassword);
     await User.updateOne({ email }, { $set: { password: hashedNew } });
 
@@ -510,6 +491,10 @@ const createPin = async (req, res) => {
 
     if (!pin1 || !pin2 || !pin3 || !pin4) {
       return res.status(400).json({ error: "All 4 PIN digits are required." });
+    }
+    // Only single digits accepted
+    if (![pin1, pin2, pin3, pin4].every((d) => /^[0-9]$/.test(String(d)))) {
+      return res.status(400).json({ error: "PIN digits must be numeric." });
     }
 
     // Reject if PIN already set — user must change via SecurityCenter
@@ -555,7 +540,8 @@ const pinVerify = async (req, res) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// KYC Submission
+// KYC Submission  (image stored ONLY in the KYC collection — no copies
+// on the user record or the info collection)
 // ─────────────────────────────────────────────────────────────────────────────
 
 const citizenId = async (req, res) => {
@@ -565,26 +551,20 @@ const citizenId = async (req, res) => {
 
     if (!imgSrc) return res.status(400).json({ error: "ID image is required." });
 
-    const record = await OtpModel.findOne({ email });
-    if (record) {
-      await OtpModel.updateOne(
-        { email },
-        { $set: { kycStatus: "Inreview", kycPic: imgSrc } }
-      );
-    } else {
-      await OtpModel.create({
-        email,
-        Otp: "",
-        status: "Unverified",
-        kycStatus: "Inreview",
-        kycPic: imgSrc,
-      });
+    // Accept only a data URL image, capped by the express json body limit
+    if (typeof imgSrc !== "string" || !/^data:image\//.test(imgSrc)) {
+      return res.status(400).json({ error: "Invalid ID image format." });
     }
 
-    await userInfomation.updateOne({ email }, { $set: { IdProfile: imgSrc } });
+    await KycModel.updateOne(
+      { email },
+      { $set: { kycStatus: "Inreview", kycPic: imgSrc, submittedAt: new Date() } },
+      { upsert: true }
+    );
+
     await User.updateOne(
       { email },
-      { $set: { citizenId: imgSrc, verification: "Inreview" } }
+      { $set: { verification: "Inreview" } }
     );
 
     return res.json({ success: "KYC submitted successfully." });
@@ -612,7 +592,7 @@ const getHistory = async (req, res) => {
 const getNotification = async (req, res) => {
   try {
     const email = req.user.email;
-    const notificationList = await notificationModel
+    const notificationList = await NotificationModel
       .find({ email })
       .sort({ timestamp: -1 });
     return res.json({ notificationList });
@@ -624,7 +604,6 @@ const getNotification = async (req, res) => {
 
 /**
  * Mark all notifications as read and reset the unread counter to 0.
- * Called when the user opens the notification panel.
  */
 const markNotificationsRead = async (req, res) => {
   try {
@@ -666,17 +645,22 @@ const createNotification = async (req, res) => {
       timestamp,
     });
 
-    // Increment unread counter
     await User.updateOne({ email }, { $inc: { NotificationSeen: 1 } });
 
-    // For send transactions, also create a history record
-    if (For === "sendSuccess" && valueSend && amount) {
+    // For send transactions, also create a history record — amounts are
+    // validated server-side, never taken at face value beyond numeric checks.
+    if (For === "sendSuccess" && valueSend !== undefined && amount !== undefined) {
+      const valueEth = toFiniteNumber(valueSend, { min: 0, max: 1e9 });
+      const valueUsd = toFiniteNumber(amount,   { min: 0, max: 1e12 });
+      if (!valueEth.ok || !valueUsd.ok) {
+        return res.status(400).json({ error: "Invalid transaction amounts." });
+      }
       await history.create({
         email,
         type:      "Sent",
         Status:    "Success",
-        valueEth:  valueSend,
-        valueUsd:  Number(amount),
+        valueEth:  valueEth.value,
+        valueUsd:  valueUsd.value,
         timestamp,
       });
     }
@@ -695,7 +679,8 @@ const createNotification = async (req, res) => {
 const tokenViews = async (req, res) => {
   try {
     const response = await fetch(
-      "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd"
+      "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd",
+      { signal: AbortSignal.timeout(8000) }
     );
     if (!response.ok) {
       return res.status(502).json({ error: "Failed to fetch market data." });
@@ -850,19 +835,69 @@ const getAccounts = async (req, res) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Contract One
+//
+// SECURITY: all client-submitted numeric fields (prices, gas, profit) are
+// validated and coerced server-side. On-chain values (transactionHash,
+// blockNumber, ...) are stored as reference data only — they are never used
+// to compute balances or profit without numeric validation. Full on-chain
+// verification of the deposit tx is scheduled for Phase 2.
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** Shared validator for the client-submitted contract payload. */
+function validateContractPayload(body) {
+  const contractPrice = toFiniteNumber(body.contractPrice, { min: 0, max: 1e9 });
+  if (!contractPrice.ok) {
+    return { error: "Invalid contract price." };
+  }
+  const priceUsd = toFiniteNumber(body.priceUsd, { min: 0, max: 1e12 });
+  const gasFee   = toFiniteNumber(body.gasFee, { min: 0, max: 1e6 });
+
+  return {
+    contractPrice: contractPrice.value,
+    priceUsd:      priceUsd.ok ? priceUsd.value : contractPrice.value,
+    gasFee:        gasFee.ok ? gasFee.value : 0,
+    to:            cleanStr(body.to, 64),
+    from:          cleanStr(body.from, 64),
+    name:          cleanStr(body.name, 120),
+    status:        cleanStr(body.status, 32),
+    transactionHash: cleanStr(body.transactionHash, 128),
+    blockHash:       cleanStr(body.blockHash, 128),
+    blockNumber:     toFiniteNumber(body.blockNumber, { min: 0, max: 1e12 }).value || 0,
+    cumulativeGasUsed: toFiniteNumber(body.cumulativeGasUsed, { min: 0, max: 1e12 }).value || 0,
+  };
+}
+
+/** Recomputes the profit share from validated inputs (never trusts the client value). */
+async function distributeProfitShare(ContractModel, contractPrice, admin, isContractTwo) {
+  const activeCount = await ContractModel.countDocuments({ status: "Activated" });
+  const profitShare = (contractPrice * admin.IncreasePercent) / Math.max(1, activeCount);
+
+  await ContractModel.updateMany({ status: "Activated" }, { $inc: { contractProfit: profitShare } });
+  const adminInc = { totalContractProfit: profitShare };
+  if (isContractTwo) adminInc.totalContractTwo = 1;
+  else adminInc.totalContractOne = 1;
+  await Admin.updateOne(
+    { adminEmail: "bitclubcontract@gmail.com" },
+    { $inc: adminInc }
+  );
+}
 
 const contractOne = async (req, res) => {
   try {
     const email = req.user.email;
-    const {
-      to, from, name, gasFee, status, contractPrice, contractProfit,
-      cumulativeGasUsed, blockNumber, blockHash, transactionHash, priceUsd,
-    } = req.body;
 
     const existing = await UserContractOne.findOne({ email });
     if (existing) {
       return res.json({ activated: true, success: "Contract already activated." });
+    }
+
+    const v = validateContractPayload(req.body);
+    if (v.error) return res.status(400).json({ error: v.error });
+
+    // Duplicate-submission guard: same tx hash cannot activate twice
+    if (v.transactionHash) {
+      const dup = await UserContractOne.findOne({ transactionHash: v.transactionHash });
+      if (dup) return res.status(409).json({ error: "This transaction has already been used." });
     }
 
     function setExpirationDate() {
@@ -872,33 +907,26 @@ const contractOne = async (req, res) => {
     }
 
     const created = await UserContractOne.create({
-      to, from, email, name, gasFee, status,
-      contractPrice, contractProfit, cumulativeGasUsed,
-      blockNumber, blockHash, transactionHash, priceUsd,
+      ...v,
+      email,
+      contractProfit: 0,
       tmp: new Date(), minWithrawalDate: setExpirationDate(),
     });
 
     await history.create({
       email, type: "Deposite", Status: "Success",
-      valueEth: contractPrice, valueUsd: priceUsd,
+      valueEth: v.contractPrice, valueUsd: v.priceUsd,
       timestamp: Date.now(),
     });
 
-    // Distribute profit among active contracts
     const admin = await Admin.findOne({ adminEmail: "bitclubcontract@gmail.com" });
     if (admin) {
-      const profitShare = (contractPrice * admin.IncreasePercent) /
-        Math.max(1, await UserContractOne.countDocuments({ status: "Activated" }));
-      await UserContractOne.updateMany({ status: "Activated" }, { $inc: { contractProfit: profitShare } });
-      await Admin.updateOne(
-        { adminEmail: "bitclubcontract@gmail.com" },
-        { $inc: { totalContractOne: 1, totalContractProfit: profitShare } }
-      );
+      await distributeProfitShare(UserContractOne, v.contractPrice, admin, false);
     } else {
       await Admin.create({
         totalUser: 1, totalContractOne: 1, totalContractTwo: 0,
         adminName: "Bitclub", adminEmail: "bitclubcontract@gmail.com",
-        totalContractProfit: 0, contractOnePrice: contractPrice,
+        totalContractProfit: 0, contractOnePrice: v.contractPrice,
         contractTwoPrice: 0, marketCap: 0, IncreasePercent: 0.15,
       });
     }
@@ -949,10 +977,17 @@ const pauseContractOne = async (req, res) => {
 const reActivateContractOne = async (req, res) => {
   try {
     const email = req.user.email;
-    const {
-      to, from, name, gasFee, status, contractPrice, contractProfit,
-      cumulativeGasUsed, blockNumber, blockHash, transactionHash, priceUsd,
-    } = req.body;
+
+    const v = validateContractPayload(req.body);
+    if (v.error) return res.status(400).json({ error: v.error });
+
+    // Duplicate-submission guard for reactivation
+    if (v.transactionHash) {
+      const dup = await UserContractOne.findOne({ transactionHash: v.transactionHash });
+      if (dup && dup.email !== email) {
+        return res.status(409).json({ error: "This transaction has already been used." });
+      }
+    }
 
     function setExpirationDate() {
       const d = new Date();
@@ -964,8 +999,8 @@ const reActivateContractOne = async (req, res) => {
       { email },
       {
         $set: {
-          to, from, name, gasFee, status, contractPrice, contractProfit,
-          cumulativeGasUsed, blockNumber, blockHash, transactionHash,
+          ...v,
+          contractProfit: 0,
           tmp: new Date(), minWithrawalDate: setExpirationDate(),
         },
       }
@@ -973,19 +1008,13 @@ const reActivateContractOne = async (req, res) => {
 
     await history.create({
       email, type: "Deposite", Status: "Success",
-      valueEth: contractPrice, valueUsd: priceUsd,
+      valueEth: v.contractPrice, valueUsd: v.priceUsd,
       timestamp: Date.now(),
     });
 
     const admin = await Admin.findOne({ adminEmail: "bitclubcontract@gmail.com" });
     if (admin) {
-      const profitShare = (contractPrice * admin.IncreasePercent) /
-        Math.max(1, await UserContractOne.countDocuments({ status: "Activated" }));
-      await UserContractOne.updateMany({ status: "Activated" }, { $inc: { contractProfit: profitShare } });
-      await Admin.updateOne(
-        { adminEmail: "bitclubcontract@gmail.com" },
-        { $inc: { totalContractProfit: profitShare } }
-      );
+      await distributeProfitShare(UserContractOne, v.contractPrice, admin, false);
     }
 
     return res.json({ success: "Contract reactivated successfully." });
@@ -998,19 +1027,30 @@ const reActivateContractOne = async (req, res) => {
 const contractOneTrxLogs = async (req, res) => {
   try {
     const email = req.user.email;
-    const {
-      name, amount, to, from, blockNumber, transactionHash,
-      status, blockHash, gasFee, contractProfit, contractPrice, priceEth,
-    } = req.body;
+    const amount = toFiniteNumber(req.body.amount, { min: 0.00000001, max: 1e9 });
+    const priceEth = toFiniteNumber(req.body.priceEth, { min: 0, max: 1e9 });
+    if (!amount.ok || !priceEth.ok) {
+      return res.status(400).json({ error: "Valid transaction amounts are required." });
+    }
 
     await PauseLogs.create({
-      name, email, amount, to, from, blockNumber,
-      transactionHash, status, blockHash, gasFee, contractProfit, contractPrice,
+      name: cleanStr(req.body.name, 120),
+      email,
+      amount: amount.value,
+      to:   cleanStr(req.body.to, 64),
+      from: cleanStr(req.body.from, 64),
+      blockNumber:    toFiniteNumber(req.body.blockNumber, { min: 0, max: 1e12 }).value || 0,
+      transactionHash: cleanStr(req.body.transactionHash, 128),
+      status:    cleanStr(req.body.status, 32),
+      blockHash: cleanStr(req.body.blockHash, 128),
+      gasFee:    toFiniteNumber(req.body.gasFee, { min: 0, max: 1e6 }).value || 0,
+      contractProfit: toFiniteNumber(req.body.contractProfit, { min: 0, max: 1e9 }).value || 0,
+      contractPrice:  toFiniteNumber(req.body.contractPrice, { min: 0, max: 1e9 }).value || 0,
     });
 
     await history.create({
       email, type: "Withdrawn", Status: "Success",
-      valueEth: priceEth, valueUsd: amount,
+      valueEth: priceEth.value, valueUsd: amount.value,
       timestamp: Date.now(),
     });
 
@@ -1021,24 +1061,28 @@ const contractOneTrxLogs = async (req, res) => {
   }
 };
 
+/**
+ * Withdraw contract-one profit.
+ * Atomic decrement: the update only succeeds when the contract still holds
+ * at least `amount`, which makes concurrent duplicate withdrawals impossible.
+ */
 const getProfitOne = async (req, res) => {
   try {
     const email = req.user.email;
-    const { amount } = req.body;
-
-    if (!amount || isNaN(Number(amount))) {
+    const amount = toFiniteNumber(req.body.amount, { min: 0.00000001, max: 1e9 });
+    if (!amount.ok) {
       return res.status(400).json({ error: "Valid withdrawal amount is required." });
     }
 
-    const contract = await UserContractOne.findOne({ email });
-    if (!contract) return res.status(404).json({ error: "Contract not found." });
+    const result = await UserContractOne.updateOne(
+      { email, contractProfit: { $gte: amount.value } },
+      { $inc: { contractProfit: -amount.value } }
+    );
 
-    const remaining = contract.contractProfit - Number(amount);
-    if (remaining < 0) {
+    if (result.matchedCount === 0) {
       return res.status(400).json({ error: "Withdrawal amount exceeds available profit." });
     }
 
-    await UserContractOne.updateOne({ email }, { $set: { contractProfit: remaining } });
     return res.json({ success: true });
   } catch (err) {
     console.error("getProfitOne error:", err.message);
@@ -1047,20 +1091,24 @@ const getProfitOne = async (req, res) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Contract Two
+// Contract Two (same security model as Contract One)
 // ─────────────────────────────────────────────────────────────────────────────
 
 const contractTwo = async (req, res) => {
   try {
     const email = req.user.email;
-    const {
-      to, from, name, gasFee, status, contractPrice, contractProfit,
-      cumulativeGasUsed, blockNumber, blockHash, transactionHash, priceUsd,
-    } = req.body;
 
     const existing = await ContractTwo.findOne({ email });
     if (existing) {
       return res.json({ activated: true, success: "Contract already activated." });
+    }
+
+    const v = validateContractPayload(req.body);
+    if (v.error) return res.status(400).json({ error: v.error });
+
+    if (v.transactionHash) {
+      const dup = await ContractTwo.findOne({ transactionHash: v.transactionHash });
+      if (dup) return res.status(409).json({ error: "This transaction has already been used." });
     }
 
     function setExpirationDate() {
@@ -1070,33 +1118,27 @@ const contractTwo = async (req, res) => {
     }
 
     const created = await ContractTwo.create({
-      to, from, email, name, gasFee, status,
-      contractPrice, contractProfit, cumulativeGasUsed,
-      blockNumber, blockHash, transactionHash, priceUsd,
+      ...v,
+      email,
+      contractProfit: 0,
       tmp: new Date(), minWithrawalDate: setExpirationDate(),
     });
 
     await history.create({
       email, type: "Deposite", Status: "Success",
-      valueEth: contractPrice, valueUsd: priceUsd,
+      valueEth: v.contractPrice, valueUsd: v.priceUsd,
       timestamp: Date.now(),
     });
 
     const admin = await Admin.findOne({ adminEmail: "bitclubcontract@gmail.com" });
     if (admin) {
-      const profitShare = (contractPrice * admin.IncreasePercent) /
-        Math.max(1, await ContractTwo.countDocuments({ status: "Activated" }));
-      await ContractTwo.updateMany({ status: "Activated" }, { $inc: { contractProfit: profitShare } });
-      await Admin.updateOne(
-        { adminEmail: "bitclubcontract@gmail.com" },
-        { $inc: { totalContractTwo: 1, totalContractProfit: profitShare } }
-      );
+      await distributeProfitShare(ContractTwo, v.contractPrice, admin, true);
     } else {
       await Admin.create({
         totalUser: 1, totalContractOne: 0, totalContractTwo: 1,
         adminName: "Bitclub", adminEmail: "bitclubcontract@gmail.com",
         totalContractProfit: 0, contractOnePrice: 0,
-        contractTwoPrice: contractPrice, marketCap: 0, IncreasePercent: 0.15,
+        contractTwoPrice: v.contractPrice, marketCap: 0, IncreasePercent: 0.15,
       });
     }
 
@@ -1146,10 +1188,16 @@ const pauseContractTwo = async (req, res) => {
 const reActivateContractTwo = async (req, res) => {
   try {
     const email = req.user.email;
-    const {
-      to, from, name, gasFee, status, contractPrice, contractProfit,
-      cumulativeGasUsed, blockNumber, blockHash, transactionHash, priceUsd,
-    } = req.body;
+
+    const v = validateContractPayload(req.body);
+    if (v.error) return res.status(400).json({ error: v.error });
+
+    if (v.transactionHash) {
+      const dup = await ContractTwo.findOne({ transactionHash: v.transactionHash });
+      if (dup && dup.email !== email) {
+        return res.status(409).json({ error: "This transaction has already been used." });
+      }
+    }
 
     function setExpirationDate() {
       const d = new Date();
@@ -1161,8 +1209,8 @@ const reActivateContractTwo = async (req, res) => {
       { email },
       {
         $set: {
-          to, from, name, gasFee, status, contractPrice, contractProfit,
-          cumulativeGasUsed, blockNumber, blockHash, transactionHash,
+          ...v,
+          contractProfit: 0,
           tmp: new Date(), minWithrawalDate: setExpirationDate(),
         },
       }
@@ -1170,19 +1218,13 @@ const reActivateContractTwo = async (req, res) => {
 
     await history.create({
       email, type: "Deposite", Status: "Success",
-      valueEth: contractPrice, valueUsd: priceUsd,
+      valueEth: v.contractPrice, valueUsd: v.priceUsd,
       timestamp: Date.now(),
     });
 
     const admin = await Admin.findOne({ adminEmail: "bitclubcontract@gmail.com" });
     if (admin) {
-      const profitShare = (contractPrice * admin.IncreasePercent) /
-        Math.max(1, await ContractTwo.countDocuments({ status: "Activated" }));
-      await ContractTwo.updateMany({ status: "Activated" }, { $inc: { contractProfit: profitShare } });
-      await Admin.updateOne(
-        { adminEmail: "bitclubcontract@gmail.com" },
-        { $inc: { totalContractProfit: profitShare } }
-      );
+      await distributeProfitShare(ContractTwo, v.contractPrice, admin, true);
     }
 
     return res.json({ success: "Contract reactivated successfully." });
@@ -1195,19 +1237,30 @@ const reActivateContractTwo = async (req, res) => {
 const contractTwoTrxLogs = async (req, res) => {
   try {
     const email = req.user.email;
-    const {
-      name, amount, to, from, blockNumber, transactionHash,
-      status, blockHash, gasFee, contractProfit, contractPrice, priceEth,
-    } = req.body;
+    const amount = toFiniteNumber(req.body.amount, { min: 0.00000001, max: 1e9 });
+    const priceEth = toFiniteNumber(req.body.priceEth, { min: 0, max: 1e9 });
+    if (!amount.ok || !priceEth.ok) {
+      return res.status(400).json({ error: "Valid transaction amounts are required." });
+    }
 
     await PauseLogs.create({
-      name, email, amount, to, from, blockNumber,
-      transactionHash, status, blockHash, gasFee, contractProfit, contractPrice,
+      name: cleanStr(req.body.name, 120),
+      email,
+      amount: amount.value,
+      to:   cleanStr(req.body.to, 64),
+      from: cleanStr(req.body.from, 64),
+      blockNumber:    toFiniteNumber(req.body.blockNumber, { min: 0, max: 1e12 }).value || 0,
+      transactionHash: cleanStr(req.body.transactionHash, 128),
+      status:    cleanStr(req.body.status, 32),
+      blockHash: cleanStr(req.body.blockHash, 128),
+      gasFee:    toFiniteNumber(req.body.gasFee, { min: 0, max: 1e6 }).value || 0,
+      contractProfit: toFiniteNumber(req.body.contractProfit, { min: 0, max: 1e9 }).value || 0,
+      contractPrice:  toFiniteNumber(req.body.contractPrice, { min: 0, max: 1e9 }).value || 0,
     });
 
     await history.create({
       email, type: "Withdrawn", Status: "Success",
-      valueEth: priceEth, valueUsd: amount,
+      valueEth: priceEth.value, valueUsd: amount.value,
       timestamp: Date.now(),
     });
 
@@ -1218,24 +1271,24 @@ const contractTwoTrxLogs = async (req, res) => {
   }
 };
 
+/** Atomic profit withdrawal for contract two. */
 const getProfitTwo = async (req, res) => {
   try {
     const email = req.user.email;
-    const { amount } = req.body;
-
-    if (!amount || isNaN(Number(amount))) {
+    const amount = toFiniteNumber(req.body.amount, { min: 0.00000001, max: 1e9 });
+    if (!amount.ok) {
       return res.status(400).json({ error: "Valid withdrawal amount is required." });
     }
 
-    const contract = await ContractTwo.findOne({ email });
-    if (!contract) return res.status(404).json({ error: "Contract not found." });
+    const result = await ContractTwo.updateOne(
+      { email, contractProfit: { $gte: amount.value } },
+      { $inc: { contractProfit: -amount.value } }
+    );
 
-    const remaining = contract.contractProfit - Number(amount);
-    if (remaining < 0) {
+    if (result.matchedCount === 0) {
       return res.status(400).json({ error: "Withdrawal amount exceeds available profit." });
     }
 
-    await ContractTwo.updateOne({ email }, { $set: { contractProfit: remaining } });
     return res.json({ success: true });
   } catch (err) {
     console.error("getProfitTwo error:", err.message);
@@ -1263,10 +1316,6 @@ module.exports = {
   citizenId,
   pinVerify,
   tester,
-  getOTP,
-  fetchKyc,
-  fetchOTP,
-  verifyOtp,
   getAccounts,
   BNBWalletAuth,
   getProfitOne,
@@ -1280,6 +1329,8 @@ module.exports = {
   contractTwo,
   BtcWalletAuth,
   fetchAllKyc,
+  fetchKyc,
+  getKycImage,
   ApproveKyc,
   DeleteKyc,
   DeclineKyc,

@@ -14,10 +14,14 @@ export const loginApi = async (email, password) => {
   return data;
 };
 
-export const googleLoginApi = async (payload) => {
+/**
+ * Google sign-in. Sends ONLY the raw Google ID token (credential) —
+ * email/name/picture are extracted and verified server-side.
+ */
+export const googleLoginApi = async (credential) => {
   const { data } = await axios.post(
     "/loginGoogle",
-    payload,
+    { credential },
     { withCredentials: true }
   );
   return data;

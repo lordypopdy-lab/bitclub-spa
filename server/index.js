@@ -32,7 +32,8 @@ const allowedOrigins = [
 function isOriginAllowed(origin) {
   if (!origin) return false; // block requests with no origin (non-browser)
   if (allowedOrigins.includes(origin)) return true;
-  if (/^https:\/\/[a-z0-9-]+-[a-z0-9]+-[a-z0-9]+\.vercel\.app$/.test(origin)) return true;
+  // Only BITCLUB's own preview deployments — a generic *.vercel.app rule
+  // would let any unrelated Vercel project call this API with credentials.
   if (/^https:\/\/bitclub[a-z0-9-]*\.vercel\.app$/.test(origin)) return true;
   return false;
 }

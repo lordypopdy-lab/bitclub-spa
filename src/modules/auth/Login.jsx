@@ -2,7 +2,6 @@ import { useState, useEffect } from "react";
 import toast from "react-hot-toast";
 import { GoogleLogin } from "@react-oauth/google";
 import { gapi } from "gapi-script";
-import { jwtDecode } from "jwt-decode";
 import { FiEye, FiEyeOff } from "react-icons/fi"; 
 import { useNavigate, Link } from "react-router-dom";
 
@@ -75,23 +74,18 @@ const Login = () => {
     setLoading(true);
 
     try {
-      const decoded = jwtDecode(credentialResponse.credential);
-      const { email, name, picture, email_verified } = decoded;
+      // Only the signed Google credential is sent — the server verifies it
+      // and derives email/name/picture from the verified token.
+      const res = await googleLoginApi(credentialResponse.credential);
 
-      if (email_verified) {
-        const res = await googleLoginApi({ email, name, picture });
+      toast.success("Login Successfully, Welcome!");
 
-        toast.success("Login Successfully, Welcome!");
+      localStorage.setItem("email", res.email);
+      localStorage.setItem("pin", res._id);
 
-        localStorage.setItem("email", email);
-        localStorage.setItem("pin", res._id);
+      setUser(res);
 
-        setUser(res);
-
-        setTimeout(() => {
-          navigate("/Home");
-        }, 1000);
-      }
+      navigate("/Home");
     } catch (error) {
       toast.error("Login failed");
       setLoading(false);
